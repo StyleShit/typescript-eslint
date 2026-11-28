@@ -54,6 +54,94 @@ export function filterListener(
   };
 }
 
+/** A listener call deferred by {@link filterListenersInOrder}. */
+export interface DeferredCall {
+  node: TSESTree.Node;
+  selector: string;
+}
+
+/**
+ * Like {@link filterListener}, for listeners that share state: every call of
+ * every selector is queued in traversal order, and the calls `mayReport`
+ * can't rule out are replayed in that same order. Dropping a call is only
+ * sound when no other call could report about the nodes it would have seen.
+ */
+export function filterListenersInOrder(
+  listeners: TSESLint.RuleListener,
+  selectors: readonly string[],
+  mayReport: (calls: readonly DeferredCall[]) => readonly boolean[],
+): TSESLint.RuleListener {
+  const originals = new Map(
+    selectors.flatMap(selector => {
+      const listener = listeners[selector] as
+        ((node: TSESTree.Node) => void) | undefined;
+      return listener ? [[selector, listener] as const] : [];
+    }),
+  );
+  if (!originals.size) {
+    return listeners;
+  }
+  const exit = listeners['Program:exit'];
+  const calls: DeferredCall[] = [];
+  return {
+    ...listeners,
+    ...Object.fromEntries(
+      [...originals.keys()].map(selector => [
+        selector,
+        (node: TSESTree.Node) => {
+          calls.push({ node, selector });
+        },
+      ]),
+    ),
+    'Program:exit'(program): void {
+      const results = calls.length ? mayReport(calls) : [];
+      calls.forEach((call, index) => {
+        if (results[index]) {
+          originals.get(call.selector)?.(call.node);
+        }
+      });
+      exit?.(program);
+    },
+  };
+}
+
+/**
+ * For each type: whether it may be reported as a thenable condition, i.e.
+ * a constituent of its apparent type is thenable, or every constituent has
+ * a `then` property (no-misused-promises' `isAlwaysThenable` starts there).
+ */
+export function mayBeThenableEach(
+  api: API,
+  checker: Checker,
+  types: readonly Type[],
+): boolean[] {
+  const apparentTypes = batchEach(api, types, type =>
+    checker.getApparentType.gen(type),
+  );
+  const parts = getUnionConstituents(api, apparentTypes);
+  const flatParts = distinct(parts.flat());
+  const thenable = new Map(
+    zip(
+      flatParts.map(part => part.id),
+      isThenableEach(api, checker, flatParts),
+    ),
+  );
+  const hasThen = new Map(
+    zip(
+      flatParts.map(part => part.id),
+      batchEach(api, flatParts, part => part.getProperty.gen('then')).map(
+        then => then != null,
+      ),
+    ),
+  );
+  return parts.map(
+    constituents =>
+      constituents.some(part => thenable.get(part.id)) ||
+      (constituents.length > 0 &&
+        constituents.every(part => hasThen.get(part.id))),
+  );
+}
+
 // Type ids are stable within a checker, so whether a type is thenable is shared across files.
 const thenableByChecker = new WeakMap<Checker, Map<number, boolean>>();
 
