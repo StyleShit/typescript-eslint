@@ -8,8 +8,10 @@ import type { MessageId, Options } from '../no-misused-promises';
 import {
   batchEach,
   distinct,
-  filterListener,
+  filterListenersByType,
+  getApparentTypes,
   getUnionConstituents,
+  mayBeThenableEach,
   zip,
 } from './utils';
 
@@ -18,52 +20,127 @@ type Create = ESLintUtils.RuleCreateWithOptions<Options, MessageId>;
 /**
  * The tsgo implementation of `no-misused-promises`.
  *
- * For `checksVoidReturn.arguments`, the rule walks the signatures and
- * parameters of every call's callee before it looks at the arguments, one
- * round trip per step through the adapters. It only reports an argument that
- * returns a thenable, so here every argument of the file is checked for that
- * in a few batched requests, and only calls with such an argument (or a
- * spread) reach the rule's own listeners. The other checks run unchanged.
+ * The rule's checks walk signatures, parameters and contextual types one
+ * round trip per step through the adapters. Yet each check only reports a
+ * value that is thenable (conditionals, spreads) or that returns a thenable
+ * (arguments, predicates, properties, returns, assignments). Here those
+ * values of the whole file are checked for that in a few batched requests,
+ * and only the nodes that pass reach the rule's own listeners. JSX attributes,
+ * inherited methods and annotated declarations run unchanged.
  */
 export function createTsgo(createDefault: Create): Create {
   return (context, options) => {
-    const { api, checker, getNativeNode } =
+    const { api, checker } =
       ESLintUtils.getNativeParserServices(context).native;
 
-    function mayReport(
-      nodes: readonly (TSESTree.CallExpression | TSESTree.NewExpression)[],
-    ): boolean[] {
-      const spreads = nodes.map(node =>
-        node.arguments.some(
-          argument => argument.type === AST_NODE_TYPES.SpreadElement,
-        ),
-      );
-      const checked = nodes.flatMap((node, index) =>
-        spreads[index] ? [] : node.arguments,
-      );
-      const thenable = new Map<TSESTree.Node, boolean>();
-      if (checked.length) {
-        const types = checker.getTypeAtLocation(checked.map(getNativeNode));
-        mayReturnThenableEach(api, checker, types).forEach((result, index) =>
-          thenable.set(checked[index], result),
-        );
-      }
-      return nodes.map(
-        (node, index) =>
-          spreads[index] ||
-          node.arguments.some(argument => thenable.get(argument)),
-      );
-    }
+    // Conditionals keep a set of checked nodes, so they are filtered together,
+    // in the order they were visited.
+    const thenableListeners = filterListenersByType(
+      context,
+      createDefault(context, options),
+      [
+        AST_NODE_TYPES.ConditionalExpression,
+        AST_NODE_TYPES.DoWhileStatement,
+        AST_NODE_TYPES.ForStatement,
+        AST_NODE_TYPES.IfStatement,
+        AST_NODE_TYPES.LogicalExpression,
+        'UnaryExpression[operator="!"]',
+        AST_NODE_TYPES.WhileStatement,
+        AST_NODE_TYPES.SpreadElement,
+      ],
+      (
+        node:
+          | TSESTree.ConditionalExpression
+          | TSESTree.DoWhileStatement
+          | TSESTree.ForStatement
+          | TSESTree.IfStatement
+          | TSESTree.LogicalExpression
+          | TSESTree.SpreadElement
+          | TSESTree.UnaryExpression
+          | TSESTree.WhileStatement,
+      ) => {
+        switch (node.type) {
+          case AST_NODE_TYPES.LogicalExpression:
+            return getConditionalOperands(node);
+          case AST_NODE_TYPES.SpreadElement:
+            return [node.argument];
+          case AST_NODE_TYPES.UnaryExpression:
+            return getConditionalOperands(node.argument);
+          default:
+            return node.test ? getConditionalOperands(node.test) : false;
+        }
+      },
+      types => mayBeThenableEach(api, checker, types),
+    );
 
-    let listeners = createDefault(context, options);
-    for (const selector of [
-      AST_NODE_TYPES.CallExpression,
-      AST_NODE_TYPES.NewExpression,
-    ]) {
-      listeners = filterListener(listeners, selector, mayReport);
-    }
-    return listeners;
+    return filterListenersByType(
+      context,
+      thenableListeners,
+      [
+        AST_NODE_TYPES.AssignmentExpression,
+        AST_NODE_TYPES.CallExpression,
+        'CallExpression > MemberExpression',
+        AST_NODE_TYPES.NewExpression,
+        AST_NODE_TYPES.Property,
+        AST_NODE_TYPES.ReturnStatement,
+        AST_NODE_TYPES.VariableDeclarator,
+      ],
+      (
+        node:
+          | TSESTree.AssignmentExpression
+          | TSESTree.CallExpression
+          | TSESTree.MemberExpression
+          | TSESTree.NewExpression
+          | TSESTree.Property
+          | TSESTree.ReturnStatement
+          | TSESTree.VariableDeclarator,
+      ) => {
+        switch (node.type) {
+          case AST_NODE_TYPES.AssignmentExpression:
+            return [node.right];
+          case AST_NODE_TYPES.CallExpression:
+          case AST_NODE_TYPES.NewExpression:
+            return (
+              node.arguments.some(
+                argument => argument.type === AST_NODE_TYPES.SpreadElement,
+              ) || node.arguments
+            );
+          // Array predicates: the callback.
+          case AST_NODE_TYPES.MemberExpression: {
+            const callback =
+              node.parent.type === AST_NODE_TYPES.CallExpression
+                ? node.parent.arguments.at(0)
+                : undefined;
+            return (
+              callback?.type === AST_NODE_TYPES.SpreadElement ||
+              (callback ? [callback] : false)
+            );
+          }
+          case AST_NODE_TYPES.Property:
+            return [node.value];
+          case AST_NODE_TYPES.ReturnStatement:
+            return node.argument ? [node.argument] : false;
+          // `using` and annotated declarations also check `Symbol.dispose`.
+          case AST_NODE_TYPES.VariableDeclarator:
+            return (
+              node.init != null &&
+              (node.parent.kind === 'using' || node.id.typeAnnotation != null)
+            );
+        }
+      },
+      types => mayReturnThenableEach(api, checker, types),
+    );
   };
+}
+
+/** The operands `checkConditional` may check under a logical expression. */
+function getConditionalOperands(node: TSESTree.Node): TSESTree.Node[] {
+  return node.type === AST_NODE_TYPES.LogicalExpression
+    ? [
+        ...getConditionalOperands(node.left),
+        ...getConditionalOperands(node.right),
+      ]
+    : [node];
 }
 
 /**
@@ -78,7 +155,7 @@ function mayReturnThenableEach(
 ): boolean[] {
   const parts = getUnionConstituents(
     api,
-    batchEach(api, types, type => checker.getApparentType.gen(type)),
+    getApparentTypes(api, checker, types),
   );
   const owners = distinct(parts.flat());
   const signaturesOfOwners = batchEach(api, owners, owner =>
@@ -101,34 +178,5 @@ function mayReturnThenableEach(
   );
   return parts.map(constituents =>
     constituents.some(part => ownerReturnsThenable.get(part.id)),
-  );
-}
-
-/**
- * Whether each type may be thenable: a constituent of its apparent type has
- * a `then` property. `tsutils.isThenableType` starts with that same lookup,
- * so this is never false for a thenable type; it may be true for a few
- * others, which the rule then checks itself.
- */
-function mayBeThenableEach(
-  api: API,
-  checker: Checker,
-  types: readonly Type[],
-): boolean[] {
-  const parts = getUnionConstituents(
-    api,
-    batchEach(api, types, type => checker.getApparentType.gen(type)),
-  );
-  const flatParts = distinct(parts.flat());
-  const hasThen = new Map(
-    zip(
-      flatParts.map(part => part.id),
-      batchEach(api, flatParts, part => part.getProperty.gen('then')).map(
-        then => then != null,
-      ),
-    ),
-  );
-  return parts.map(constituents =>
-    constituents.some(part => hasThen.get(part.id)),
   );
 }

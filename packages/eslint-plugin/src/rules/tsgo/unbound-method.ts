@@ -9,7 +9,7 @@ import { isSafeUse } from '../unbound-method';
 import {
   batchEach,
   distinct,
-  filterListener,
+  filterListeners,
   getIntersectionConstituents,
   getUnionConstituents,
 } from './utils';
@@ -85,9 +85,9 @@ export function createTsgo(createDefault: Create): Create {
       return results;
     }
 
-    return filterListener(
+    return filterListeners(
       createDefault(context, options),
-      AST_NODE_TYPES.MemberExpression,
+      [AST_NODE_TYPES.MemberExpression],
       mayReport,
     );
   };

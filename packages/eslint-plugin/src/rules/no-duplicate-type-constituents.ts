@@ -5,6 +5,8 @@ import { AST_NODE_TYPES } from '@typescript-eslint/utils';
 import * as tsutils from 'ts-api-utils';
 import * as ts from 'typescript';
 
+import type * as TsgoNoDuplicateTypeConstituents from './tsgo/no-duplicate-type-constituents';
+
 import {
   createRule,
   getParserServices,
@@ -26,7 +28,10 @@ type UnionOrIntersection = 'Intersection' | 'Union';
 
 const astIgnoreKeys = new Set(['loc', 'parent', 'range']);
 
-const isSameAstNode = (actualNode: unknown, expectedNode: unknown): boolean => {
+export const isSameAstNode = (
+  actualNode: unknown,
+  expectedNode: unknown,
+): boolean => {
   if (actualNode === expectedNode) {
     return true;
   }
@@ -116,6 +121,15 @@ export default createRule<Options, MessageIds>({
       ignoreUnions: false,
     },
   ],
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/no-duplicate-type-constituents') as typeof TsgoNoDuplicateTypeConstituents;
+      return tsgo.createTsgo(create);
+    },
+  },
+
   create(context, [{ ignoreIntersections, ignoreUnions }]) {
     const parserServices = getParserServices(context);
     const { sourceCode } = context;

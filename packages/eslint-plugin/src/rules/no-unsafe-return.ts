@@ -3,6 +3,8 @@ import type { TSESTree } from '@typescript-eslint/utils';
 import * as tsutils from 'ts-api-utils';
 import * as ts from 'typescript';
 
+import type * as TsgoNoUnsafeReturn from './tsgo/no-unsafe-return';
+
 import {
   AnyType,
   createRule,
@@ -41,6 +43,15 @@ export default createRule({
   },
   // eslint-disable-next-line @typescript-eslint/no-deprecated -- For compatibility with ESLint 8, see #12842
   defaultOptions: [],
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/no-unsafe-return') as typeof TsgoNoUnsafeReturn;
+      return tsgo.createTsgo(create);
+    },
+  },
+
   create(context) {
     const services = getParserServices(context);
     const checker = services.program.getTypeChecker();

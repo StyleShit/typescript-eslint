@@ -2,9 +2,13 @@ import type { TSESLint, TSESTree } from '@typescript-eslint/utils';
 import type {
   API,
   APIRequestGenerator,
+  Checker,
   Type,
   UnionOrIntersectionType,
 } from '@typescript/native/sync';
+
+import { ESLintUtils } from '@typescript-eslint/utils';
+import { TypeFlags } from '@typescript/native/sync';
 
 /*
  * Helpers for rules' tsgo implementations.
@@ -18,39 +22,178 @@ import type {
  */
 
 /**
- * Defers a stateless listener to `Program:exit`, where `mayReport` checks all
- * of its nodes at once. Only the nodes it can't rule out reach the original
- * listener, so `mayReport` must be sound: false only when the listener
- * would not report.
+ * Defers listeners to `Program:exit`, where `mayReport` checks all of their
+ * nodes at once. Only the nodes it can't rule out reach the original
+ * listeners, in the order they were visited, so `mayReport` must be sound:
+ * false only when the listener would not report.
  */
-export function filterListener(
+export function filterListeners(
   listeners: TSESLint.RuleListener,
-  selector: string,
-  // `never[]` so that filters may take the node type their selector matches.
+  selectors: readonly string[],
+  // `never[]` so that filters may take the node types their selectors match.
   mayReport: (nodes: readonly never[]) => readonly boolean[],
 ): TSESLint.RuleListener {
-  const listener = listeners[selector] as
-    ((node: TSESTree.Node) => void) | undefined;
-  if (!listener) {
+  const original = new Map(
+    selectors.flatMap(selector => {
+      const listener = listeners[selector] as
+        ((node: TSESTree.Node) => void) | undefined;
+      return listener ? [[selector, listener] as const] : [];
+    }),
+  );
+  if (!original.size) {
     return listeners;
   }
   const exit = listeners['Program:exit'];
-  const nodes: TSESTree.Node[] = [];
+  const visited: { listener: (node: TSESTree.Node) => void; node: never }[] =
+    [];
   return {
     ...listeners,
+    ...Object.fromEntries(
+      [...original].map(([selector, listener]) => [
+        selector,
+        (node: never) => {
+          visited.push({ listener, node });
+        },
+      ]),
+    ),
     'Program:exit'(program): void {
-      const results = nodes.length ? mayReport(nodes as never[]) : [];
-      nodes.forEach((node, index) => {
+      const results = visited.length
+        ? mayReport(visited.map(({ node }) => node))
+        : [];
+      visited.forEach(({ listener, node }, index) => {
         if (results[index]) {
           listener(node);
         }
       });
       exit?.(program);
     },
-    [selector]: (node: TSESTree.Node) => {
-      nodes.push(node);
-    },
   };
+}
+
+/**
+ * {@link filterListeners} for listeners that can only report when the type of
+ * one of a node's `candidates` passes `mayReport`. `candidates` may also
+ * decide a node without types: true keeps it, false drops it.
+ */
+export function filterListenersByType(
+  context: Readonly<TSESLint.RuleContext<string, readonly unknown[]>>,
+  listeners: TSESLint.RuleListener,
+  selectors: readonly string[],
+  candidates: (node: never) => boolean | readonly TSESTree.Node[],
+  mayReport: (types: readonly Type[]) => readonly boolean[],
+): TSESLint.RuleListener {
+  const { checker, getNativeNode } =
+    ESLintUtils.getNativeParserServices(context).native;
+  return filterListeners(listeners, selectors, nodes => {
+    const picked = nodes.map(candidates);
+    const checked = [
+      ...new Set(
+        picked.flatMap(nodesOrResult =>
+          typeof nodesOrResult === 'boolean' ? [] : nodesOrResult,
+        ),
+      ),
+    ];
+    const results = new Map(
+      zip(
+        checked,
+        checked.length
+          ? mayReport(checker.getTypeAtLocation(checked.map(getNativeNode)))
+          : [],
+      ),
+    );
+    return picked.map(nodesOrResult =>
+      typeof nodesOrResult === 'boolean'
+        ? nodesOrResult
+        : nodesOrResult.some(node => results.get(node)),
+    );
+  });
+}
+
+/**
+ * Whether each type is `any`, or a type reference with `any` anywhere among
+ * its type arguments. `isUnsafeAssignment` can only flag such types.
+ */
+export function mayContainAnyEach(
+  api: API,
+  checker: Checker,
+  types: readonly Type[],
+): boolean[] {
+  const results = types.map(type => !!(type.flags & TypeFlags.Any));
+  const seen = types.map(() => new Set<number>());
+  let pending = types.flatMap((type, root) =>
+    !results[root] && type.isTypeReference() ? [{ root, type }] : [],
+  );
+  // One round trip per level of type arguments.
+  while (pending.length) {
+    const references = distinct(pending.map(({ type }) => type));
+    const typeArguments = new Map(
+      zip(
+        references.map(type => type.id),
+        batchEach(api, references, type => checker.getTypeArguments.gen(type)),
+      ),
+    );
+    const next: typeof pending = [];
+    for (const { root, type } of pending) {
+      for (const argument of typeArguments.get(type.id) ?? []) {
+        if (argument.flags & TypeFlags.Any) {
+          results[root] = true;
+        } else if (argument.isTypeReference() && !seen[root].has(argument.id)) {
+          seen[root].add(argument.id);
+          next.push({ root, type: argument });
+        }
+      }
+    }
+    pending = next.filter(({ root }) => !results[root]);
+  }
+  return results;
+}
+
+/**
+ * Whether each type may be thenable: it has a `then` property after the same
+ * apparent-type and union steps as `tsutils.isThenableType`, which starts
+ * with that lookup. So this is never false for a thenable type; it may be
+ * true for a few others, which the rule then checks itself.
+ */
+export function mayBeThenableEach(
+  api: API,
+  checker: Checker,
+  types: readonly Type[],
+): boolean[] {
+  // Rules take the apparent union constituents before calling
+  // `isThenableType`, which takes them again.
+  const outer = getUnionConstituents(
+    api,
+    getApparentTypes(api, checker, types),
+  );
+  const outerParts = distinct(outer.flat());
+  const inner = getUnionConstituents(
+    api,
+    getApparentTypes(api, checker, outerParts),
+  );
+  const innerParts = distinct(inner.flat());
+  const hasThen = new Map(
+    zip(
+      innerParts.map(part => part.id),
+      batchEach(api, innerParts, part => part.getProperty.gen('then')).map(
+        then => then != null,
+      ),
+    ),
+  );
+  const outerThenable = new Map(
+    zip(
+      outerParts.map(part => part.id),
+      inner.map(parts => parts.some(part => hasThen.get(part.id))),
+    ),
+  );
+  return outer.map(parts => parts.some(part => outerThenable.get(part.id)));
+}
+
+export function getApparentTypes(
+  api: API,
+  checker: Checker,
+  types: readonly Type[],
+): Type[] {
+  return batchEach(api, types, type => checker.getApparentType.gen(type));
 }
 
 /** Sends one request per item, all in a single round trip. */
