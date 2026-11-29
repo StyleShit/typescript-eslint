@@ -14,6 +14,7 @@ import type {
   API as NativeAPI,
   Checker as NativeChecker,
   Program as NativeProgram,
+  Type as NativeType,
 } from '@typescript/native/sync';
 import type * as ts from 'typescript';
 
@@ -297,6 +298,11 @@ export interface NativeParserServices {
   checker: NativeChecker;
   /** Maps an ESTree node to the tsgo node it was converted from. */
   getNativeNode: (node: TSESTree.Node) => NativeNode;
+  /**
+   * The types at the nodes, in one request. Shared with the classic
+   * `getTypeAtLocation`'s cache, so types other rules asked after are free.
+   */
+  getTypesAtLocations: (nodes: readonly TSESTree.Node[]) => NativeType[];
   program: NativeProgram;
   sourceFile: NativeSourceFile;
 }

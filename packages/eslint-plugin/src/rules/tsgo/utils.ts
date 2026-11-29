@@ -82,7 +82,7 @@ export function filterListenersByType(
   candidates: (node: never) => boolean | readonly TSESTree.Node[],
   mayReport: (types: readonly Type[]) => readonly boolean[],
 ): TSESLint.RuleListener {
-  const { checker, getNativeNode } =
+  const { getTypesAtLocations } =
     ESLintUtils.getNativeParserServices(context).native;
   return filterListeners(listeners, selectors, nodes => {
     const picked = nodes.map(candidates);
@@ -96,9 +96,7 @@ export function filterListenersByType(
     const results = new Map(
       zip(
         checked,
-        checked.length
-          ? mayReport(checker.getTypeAtLocation(checked.map(getNativeNode)))
-          : [],
+        checked.length ? mayReport(getTypesAtLocations(checked)) : [],
       ),
     );
     return picked.map(nodesOrResult =>

@@ -23,7 +23,7 @@ type UnionOrIntersection = TSESTree.TSIntersectionType | TSESTree.TSUnionType;
  */
 export function createTsgo(createDefault: Create): Create {
   return (context, options) => {
-    const { checker, getNativeNode } =
+    const { getTypesAtLocations } =
       ESLintUtils.getNativeParserServices(context).native;
 
     function mayReport(nodes: readonly UnionOrIntersection[]): boolean[] {
@@ -41,9 +41,7 @@ export function createTsgo(createDefault: Create): Create {
       );
       const typed = constituentLists.filter((_, index) => !results[index]);
       const flat = typed.flat();
-      const types = flat.length
-        ? checker.getTypeAtLocation(flat.map(getNativeNode))
-        : [];
+      const types = getTypesAtLocations(flat);
       let offset = 0;
       constituentLists.forEach((constituents, index) => {
         if (results[index]) {

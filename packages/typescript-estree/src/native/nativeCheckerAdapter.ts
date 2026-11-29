@@ -105,6 +105,7 @@ export function createNativeChecker({
   typeAdapter,
 }: NativeCheckerAdapterContext): {
   checker: ts.TypeChecker;
+  getTypesAtLocations: (nodes: readonly ts.Node[]) => NativeType[];
   prefetch: (nodes: {
     calls: readonly ts.Node[];
     contextual: readonly ts.Node[];
@@ -586,6 +587,30 @@ export function createNativeChecker({
       UNSUPPORTED_CHECKER_MEMBERS,
       memoized,
     ) as unknown as ts.TypeChecker,
+    // For rules' tsgo implementations: one request for the types they ask
+    // after, shared with `getTypeAtLocation`'s cache both ways.
+    getTypesAtLocations(nodes) {
+      const missing = [
+        ...new Set(
+          nodes.filter(
+            node =>
+              !getMemoEntry(memoRoots.getTypeAtLocation, [node], 1).resolved,
+          ),
+        ),
+      ];
+      if (missing.length) {
+        const types = checker.getTypeAtLocation(missing.map(unwrapLocation));
+        missing.forEach((node, index) => {
+          seed(memoRoots.getTypeAtLocation, [node], wrapType(types[index]));
+        });
+      }
+      return nodes.map(node =>
+        unwrapType(
+          getMemoEntry(memoRoots.getTypeAtLocation, [node], 1)
+            .result as ts.Type,
+        ),
+      );
+    },
     prefetch({ calls, contextual, typed }) {
       if (typed.length) {
         pendingTypes.set(unwrapNode(typed[0]).getSourceFile(), {

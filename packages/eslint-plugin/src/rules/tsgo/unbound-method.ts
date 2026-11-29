@@ -37,7 +37,7 @@ const METHOD_LIKE_KINDS = new Set<number>([
  */
 export function createTsgo(createDefault: Create): Create {
   return (context, options) => {
-    const { api, checker, getNativeNode } =
+    const { api, getTypesAtLocations } =
       ESLintUtils.getNativeParserServices(context).native;
 
     function mayReport(nodes: readonly TSESTree.MemberExpression[]): boolean[] {
@@ -53,8 +53,8 @@ export function createTsgo(createDefault: Create): Create {
       if (!named.length) {
         return results;
       }
-      const objectTypes = checker.getTypeAtLocation(
-        named.map(({ object }) => getNativeNode(object)),
+      const objectTypes = getTypesAtLocations(
+        named.map(({ object }) => object),
       );
       const unionParts = getUnionConstituents(api, objectTypes);
       const flatUnionParts = distinct(unionParts.flat());
