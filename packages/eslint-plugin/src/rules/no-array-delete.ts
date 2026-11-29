@@ -3,6 +3,8 @@ import type * as ts from 'typescript';
 
 import { AST_NODE_TYPES, AST_TOKEN_TYPES } from '@typescript-eslint/utils';
 
+import type * as TsgoNoArrayDelete from './tsgo/no-array-delete';
+
 import {
   createRule,
   getConstrainedTypeAtLocation,
@@ -30,6 +32,14 @@ export default createRule<[], MessageId>({
   },
   // eslint-disable-next-line @typescript-eslint/no-deprecated -- For compatibility with ESLint 8, see #12842
   defaultOptions: [],
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/no-array-delete') as typeof TsgoNoArrayDelete;
+      return tsgo.createTsgo(create);
+    },
+  },
   create(context) {
     const services = getParserServices(context);
     const checker = services.program.getTypeChecker();

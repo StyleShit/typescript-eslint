@@ -3,6 +3,8 @@ import type { TSESTree } from '@typescript-eslint/utils';
 import * as tsutils from 'ts-api-utils';
 import * as ts from 'typescript';
 
+import type * as TsgoRestrictPlusOperands from './tsgo/restrict-plus-operands';
+
 import {
   createRule,
   getConstrainedTypeAtLocation,
@@ -100,6 +102,14 @@ export default createRule<Options, MessageIds>({
       skipCompoundAssignments: false,
     },
   ],
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/restrict-plus-operands') as typeof TsgoRestrictPlusOperands;
+      return tsgo.createTsgo(create);
+    },
+  },
   create(
     context,
     [

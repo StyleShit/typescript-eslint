@@ -9,6 +9,7 @@ import { AST_NODE_TYPES } from '@typescript-eslint/utils';
 import { TypeFlags } from 'typescript';
 
 import type { TypeOrValueSpecifier } from '../util';
+import type * as TsgoRestrictTemplateExpressions from './tsgo/restrict-template-expressions';
 
 import {
   createRule,
@@ -124,6 +125,14 @@ export default createRule<Options, MessageId>({
       allowRegExp: true,
     },
   ],
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/restrict-template-expressions') as typeof TsgoRestrictTemplateExpressions;
+      return tsgo.createTsgo(create);
+    },
+  },
   create(context, [{ allow, ...options }]) {
     const services = getParserServices(context);
     const { program } = services;

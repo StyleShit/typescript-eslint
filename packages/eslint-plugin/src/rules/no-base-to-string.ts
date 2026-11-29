@@ -4,6 +4,8 @@ import { AST_NODE_TYPES, ASTUtils } from '@typescript-eslint/utils';
 import * as tsutils from 'ts-api-utils';
 import * as ts from 'typescript';
 
+import type * as TsgoNoBaseToString from './tsgo/no-base-to-string';
+
 import {
   createRule,
   getConstrainedTypeAtLocation,
@@ -78,6 +80,14 @@ export default createRule<Options, MessageIds>({
       ignoredTypeNames: ['Error', 'RegExp', 'URL', 'URLSearchParams'],
     },
   ],
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/no-base-to-string') as typeof TsgoNoBaseToString;
+      return tsgo.createTsgo(create);
+    },
+  },
   create(context, [option]) {
     const services = getParserServices(context);
     const { program } = services;

@@ -3,6 +3,7 @@ import type { TSESTree } from '@typescript-eslint/utils';
 import { AST_NODE_TYPES } from '@typescript-eslint/utils';
 
 import type { TypeOrValueSpecifier } from '../util';
+import type * as TsgoPreferPromiseRejectErrors from './tsgo/prefer-promise-reject-errors';
 
 import {
   createRule,
@@ -83,6 +84,14 @@ export default createRule<Options, MessageIds>({
       allowThrowingUnknown: false,
     },
   ],
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/prefer-promise-reject-errors') as typeof TsgoPreferPromiseRejectErrors;
+      return tsgo.createTsgo(create);
+    },
+  },
   create(context, [options]) {
     const services = getParserServices(context);
 

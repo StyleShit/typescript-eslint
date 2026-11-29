@@ -1,6 +1,8 @@
 import * as tsutils from 'ts-api-utils';
 import * as ts from 'typescript';
 
+import type * as TsgoNoForInArray from './tsgo/no-for-in-array';
+
 import {
   createRule,
   getConstrainedTypeAtLocation,
@@ -25,6 +27,14 @@ export default createRule({
   },
   // eslint-disable-next-line @typescript-eslint/no-deprecated -- For compatibility with ESLint 8, see #12842
   defaultOptions: [],
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/no-for-in-array') as typeof TsgoNoForInArray;
+      return tsgo.createTsgo(create);
+    },
+  },
   create(context) {
     return {
       ForInStatement(node): void {

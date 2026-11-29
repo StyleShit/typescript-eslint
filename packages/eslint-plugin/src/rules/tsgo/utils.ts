@@ -3,12 +3,13 @@ import type {
   API,
   APIRequestGenerator,
   Checker,
+  Symbol as NativeSymbol,
   Type,
   UnionOrIntersectionType,
 } from '@typescript/native/sync';
 
 import { ESLintUtils } from '@typescript-eslint/utils';
-import { TypeFlags } from '@typescript/native/sync';
+import { SymbolFlags, TypeFlags } from '@typescript/native/sync';
 
 /*
  * Helpers for rules' tsgo implementations.
@@ -108,6 +109,64 @@ export function filterListenersByType(
 }
 
 /**
+ * {@link filterListeners} that keeps every node, but first asks for the types
+ * its listener will ask after in one request: the listener then finds them in
+ * the shared cache instead of asking one at a time.
+ */
+export function prefetchTypes(
+  context: Readonly<TSESLint.RuleContext<string, readonly unknown[]>>,
+  listeners: TSESLint.RuleListener,
+  selectors: readonly string[],
+  locations: (node: never) => readonly TSESTree.Node[],
+): TSESLint.RuleListener {
+  const { getTypesAtLocations } =
+    ESLintUtils.getNativeParserServices(context).native;
+  return filterListeners(listeners, selectors, nodes => {
+    getTypesAtLocations(nodes.flatMap(locations));
+    return nodes.map(() => true);
+  });
+}
+
+/** Whether any of each type's union constituents passes `predicate`. */
+export function someConstituentEach(
+  api: API,
+  types: readonly Type[],
+  predicate: (constituent: Type) => boolean,
+): boolean[] {
+  return getUnionConstituents(api, types).map(parts => parts.some(predicate));
+}
+
+const globalPromises = new WeakMap<Checker, NativeSymbol | undefined>();
+
+/**
+ * Whether each type is a reference to the global `Promise`, so always
+ * thenable: lib's `then` takes a callback.
+ */
+export function isGlobalPromiseEach(
+  api: API,
+  checker: Checker,
+  types: readonly Type[],
+): boolean[] {
+  if (!globalPromises.has(checker)) {
+    globalPromises.set(
+      checker,
+      checker.resolveName('Promise', SymbolFlags.Type),
+    );
+  }
+  const promise = globalPromises.get(checker);
+  const references = types.filter(type => type.isTypeReference());
+  const symbols = new Map<Type, NativeSymbol | undefined>(
+    zip(
+      references,
+      batchEachCached(api, caches.symbol, references, type =>
+        type.getSymbol.gen(),
+      ),
+    ),
+  );
+  return types.map(type => promise != null && symbols.get(type) === promise);
+}
+
+/**
  * Whether each type is `any`, or a type reference with `any` anywhere among
  * its type arguments. `isUnsafeAssignment` can only flag such types.
  */
@@ -127,7 +186,9 @@ export function mayContainAnyEach(
     const typeArguments = new Map(
       zip(
         references.map(type => type.id),
-        batchEach(api, references, type => checker.getTypeArguments.gen(type)),
+        batchEachCached(api, caches.typeArguments, references, type =>
+          checker.getTypeArguments.gen(type),
+        ),
       ),
     );
     const next: typeof pending = [];
@@ -172,9 +233,9 @@ export function mayBeThenableEach(
   const hasThen = new Map(
     zip(
       innerParts.map(part => part.id),
-      batchEach(api, innerParts, part => part.getProperty.gen('then')).map(
-        then => then != null,
-      ),
+      batchEachCached(api, caches.then, innerParts, part =>
+        part.getProperty.gen('then'),
+      ).map(then => then != null),
     ),
   );
   const outerThenable = new Map(
@@ -191,7 +252,9 @@ export function getApparentTypes(
   checker: Checker,
   types: readonly Type[],
 ): Type[] {
-  return batchEach(api, types, type => checker.getApparentType.gen(type));
+  return batchEachCached(api, caches.apparent, types, type =>
+    checker.getApparentType.gen(type),
+  );
 }
 
 /** Sends one request per item, all in a single round trip. */
@@ -201,6 +264,32 @@ export function batchEach<Item, Result>(
   request: (item: Item) => APIRequestGenerator<Result>,
 ): Result[] {
   return items.length ? api.batch(...items.map(request)) : [];
+}
+
+/*
+ * Answers that only depend on the type, kept across rules and files. Types
+ * are interned per snapshot, so a type object stands for one type.
+ */
+const caches = {
+  apparent: new WeakMap<Type, Type>(),
+  constituents: new WeakMap<Type, readonly Type[]>(),
+  symbol: new WeakMap<Type, NativeSymbol | undefined>(),
+  then: new WeakMap<Type, NativeSymbol | undefined>(),
+  typeArguments: new WeakMap<Type, readonly Type[]>(),
+};
+
+/** {@link batchEach} that only asks after the types not in `cache`. */
+function batchEachCached<Item extends Type, Result>(
+  api: API,
+  cache: WeakMap<Type, Result>,
+  types: readonly Item[],
+  request: (type: Item) => APIRequestGenerator<Result>,
+): Result[] {
+  const missing = [...new Set(types.filter(type => !cache.has(type)))];
+  batchEach(api, missing, request).forEach((result, index) => {
+    cache.set(missing[index], result);
+  });
+  return types.map(type => cache.get(type) as Result);
 }
 
 /** `tsutils.unionConstituents` for each type. */
@@ -224,15 +313,17 @@ function getConstituents(
   types: readonly Type[],
   isComposite: (type: Type) => type is UnionOrIntersectionType,
 ): (readonly Type[])[] {
-  const composites = distinct(types.filter(isComposite));
+  const composites = types.filter(isComposite);
   const constituents = new Map(
     zip(
-      composites.map(type => type.id),
-      batchEach(api, composites, type => type.getTypes.gen()),
+      composites,
+      batchEachCached(api, caches.constituents, composites, type =>
+        type.getTypes.gen(),
+      ),
     ),
   );
   return types.map(type =>
-    isComposite(type) ? (constituents.get(type.id) ?? []) : [type],
+    isComposite(type) ? (constituents.get(type) ?? []) : [type],
   );
 }
 

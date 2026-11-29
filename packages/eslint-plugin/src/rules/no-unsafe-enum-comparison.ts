@@ -1,5 +1,7 @@
 import type { TSESLint, TSESTree } from '@typescript-eslint/utils';
 
+import type * as TsgoNoUnsafeEnumComparison from './tsgo/no-unsafe-enum-comparison';
+
 import { createRule, getParserServices, getStaticValue } from '../util';
 import {
   getEnumKeyForLiteral,
@@ -28,6 +30,14 @@ export default createRule({
   },
   // eslint-disable-next-line @typescript-eslint/no-deprecated -- For compatibility with ESLint 8, see #12842
   defaultOptions: [],
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/no-unsafe-enum-comparison') as typeof TsgoNoUnsafeEnumComparison;
+      return tsgo.createTsgo(create);
+    },
+  },
   create(context) {
     const parserServices = getParserServices(context);
     const typeChecker = parserServices.program.getTypeChecker();

@@ -5,6 +5,7 @@ import { AST_NODE_TYPES } from '@typescript-eslint/utils';
 import * as tsutils from 'ts-api-utils';
 
 import type { TypeOrValueSpecifier } from '../util';
+import type * as TsgoNoFloatingPromises from './tsgo/no-floating-promises';
 
 import {
   createRule,
@@ -126,6 +127,14 @@ export default createRule<Options, MessageId>({
     },
   ],
 
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/no-floating-promises') as typeof TsgoNoFloatingPromises;
+      return tsgo.createTsgo(create);
+    },
+  },
   create(context, [options]) {
     const services = getParserServices(context);
     const checker = services.program.getTypeChecker();

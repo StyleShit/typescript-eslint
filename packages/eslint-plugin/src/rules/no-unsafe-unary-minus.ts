@@ -1,6 +1,8 @@
 import * as tsutils from 'ts-api-utils';
 import * as ts from 'typescript';
 
+import type * as TsgoNoUnsafeUnaryMinus from './tsgo/no-unsafe-unary-minus';
+
 import * as util from '../util';
 
 export type Options = [];
@@ -23,6 +25,14 @@ export default util.createRule<Options, MessageIds>({
   },
   // eslint-disable-next-line @typescript-eslint/no-deprecated -- For compatibility with ESLint 8, see #12842
   defaultOptions: [],
+  backends: {
+    tsgo: create => {
+      const tsgo =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
+        require('./tsgo/no-unsafe-unary-minus') as typeof TsgoNoUnsafeUnaryMinus;
+      return tsgo.createTsgo(create);
+    },
+  },
   create(context) {
     return {
       UnaryExpression(node): void {
