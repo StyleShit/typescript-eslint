@@ -136,7 +136,44 @@ export function someConstituentEach(
   return getUnionConstituents(api, types).map(parts => parts.some(predicate));
 }
 
-const globalPromises = new WeakMap<Checker, NativeSymbol | undefined>();
+const globalTypes = new WeakMap<
+  Checker,
+  Map<string, NativeSymbol | undefined>
+>();
+
+/**
+ * Whether each type is a reference to one of the global types `names`, such
+ * as `Promise<T>` or `Array<T>`.
+ */
+export function isGlobalReferenceEach(
+  api: API,
+  checker: Checker,
+  names: readonly string[],
+  types: readonly Type[],
+): boolean[] {
+  let byName = globalTypes.get(checker);
+  if (!byName) {
+    byName = new Map();
+    globalTypes.set(checker, byName);
+  }
+  for (const name of names) {
+    if (!byName.has(name)) {
+      byName.set(name, checker.resolveName(name, SymbolFlags.Type));
+    }
+  }
+  const globals = new Set(names.map(name => byName.get(name)));
+  globals.delete(undefined);
+  const references = types.filter(type => type.isTypeReference());
+  const symbols = new Map<Type, NativeSymbol | undefined>(
+    zip(
+      references,
+      batchEachCached(api, caches.symbol, references, type =>
+        type.getSymbol.gen(),
+      ),
+    ),
+  );
+  return types.map(type => globals.has(symbols.get(type)));
+}
 
 /**
  * Whether each type is a reference to the global `Promise`, so always
@@ -147,23 +184,25 @@ export function isGlobalPromiseEach(
   checker: Checker,
   types: readonly Type[],
 ): boolean[] {
-  if (!globalPromises.has(checker)) {
-    globalPromises.set(
-      checker,
-      checker.resolveName('Promise', SymbolFlags.Type),
-    );
-  }
-  const promise = globalPromises.get(checker);
+  return isGlobalReferenceEach(api, checker, ['Promise'], types);
+}
+
+/** `checker.getTypeArguments` for each type, none if not a type reference. */
+export function getTypeArguments(
+  api: API,
+  checker: Checker,
+  types: readonly Type[],
+): (readonly Type[])[] {
   const references = types.filter(type => type.isTypeReference());
-  const symbols = new Map<Type, NativeSymbol | undefined>(
+  const typeArguments = new Map<Type, readonly Type[]>(
     zip(
       references,
-      batchEachCached(api, caches.symbol, references, type =>
-        type.getSymbol.gen(),
+      batchEachCached(api, caches.typeArguments, references, type =>
+        checker.getTypeArguments.gen(type),
       ),
     ),
   );
-  return types.map(type => promise != null && symbols.get(type) === promise);
+  return types.map(type => typeArguments.get(type) ?? []);
 }
 
 /**
@@ -264,6 +303,32 @@ export function batchEach<Item, Result>(
   request: (item: Item) => APIRequestGenerator<Result>,
 ): Result[] {
   return items.length ? api.batch(...items.map(request)) : [];
+}
+
+/** Two {@link batchEach}es in a single round trip. */
+export function batchEachTogether<First, FirstResult, Second, SecondResult>(
+  api: API,
+  first: readonly First[],
+  firstRequest: (item: First) => APIRequestGenerator<FirstResult>,
+  second: readonly Second[],
+  secondRequest: (item: Second) => APIRequestGenerator<SecondResult>,
+): [FirstResult[], SecondResult[]] {
+  const results = batchEach<
+    { first: First } | { second: Second },
+    FirstResult | SecondResult
+  >(
+    api,
+    [
+      ...first.map(item => ({ first: item })),
+      ...second.map(item => ({ second: item })),
+    ],
+    item =>
+      'first' in item ? firstRequest(item.first) : secondRequest(item.second),
+  );
+  return [
+    results.slice(0, first.length) as FirstResult[],
+    results.slice(first.length) as SecondResult[],
+  ];
 }
 
 /*
