@@ -1,10 +1,12 @@
 import type { TSESTree } from '@typescript-eslint/utils';
+import type { API, Checker, Type } from '@typescript/native/sync';
 
 import { AST_NODE_TYPES, ESLintUtils } from '@typescript-eslint/utils';
+import { TypeFlags } from '@typescript/native/sync';
 
 import type { MessageIds } from '../no-unsafe-argument';
 
-import { containsAnyEach, filterListener } from './utils';
+import { batchEach, distinct, filterListener, zip } from './utils';
 
 type Create = ESLintUtils.RuleCreateWithOptions<[], MessageIds>;
 
@@ -62,4 +64,43 @@ export function createTsgo(createDefault: Create): Create {
     }
     return listeners;
   };
+}
+
+/**
+ * Whether each type is `any`, or a type reference with `any` anywhere among
+ * its type arguments. `isUnsafeAssignment` can only flag such types.
+ */
+function containsAnyEach(
+  api: API,
+  checker: Checker,
+  types: readonly Type[],
+): boolean[] {
+  const results = types.map(type => !!(type.flags & TypeFlags.Any));
+  const seen = types.map(() => new Set<number>());
+  let pending = types.flatMap((type, root) =>
+    !results[root] && type.isTypeReference() ? [{ root, type }] : [],
+  );
+  // One round trip per level of type arguments.
+  while (pending.length) {
+    const references = distinct(pending.map(({ type }) => type));
+    const typeArguments = new Map(
+      zip(
+        references.map(type => type.id),
+        batchEach(api, references, type => checker.getTypeArguments.gen(type)),
+      ),
+    );
+    const next: typeof pending = [];
+    for (const { root, type } of pending) {
+      for (const argument of typeArguments.get(type.id) ?? []) {
+        if (argument.flags & TypeFlags.Any) {
+          results[root] = true;
+        } else if (argument.isTypeReference() && !seen[root].has(argument.id)) {
+          seen[root].add(argument.id);
+          next.push({ root, type: argument });
+        }
+      }
+    }
+    pending = next.filter(({ root }) => !results[root]);
+  }
+  return results;
 }
