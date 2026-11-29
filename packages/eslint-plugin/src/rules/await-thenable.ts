@@ -7,8 +7,6 @@ import type * as ts from 'typescript';
 import { TSESTree } from '@typescript-eslint/utils';
 import * as tsutils from 'ts-api-utils';
 
-import type * as TsgoAwaitThenable from './tsgo/await-thenable';
-
 import {
   Awaitable,
   createRule,
@@ -79,15 +77,6 @@ export default createRule<Options, MessageId>({
   // eslint-disable-next-line @typescript-eslint/no-deprecated -- For compatibility with ESLint 8, see #12842
   defaultOptions: [{ allowMixedPromiseArrays: false }],
 
-  backends: {
-    tsgo: create => {
-      const tsgo =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded only when tsgo is in use
-        require('./tsgo/await-thenable') as typeof TsgoAwaitThenable;
-      return tsgo.createTsgo(create);
-    },
-  },
-
   create(context, [{ allowMixedPromiseArrays = false }]) {
     const services = getParserServices(context);
     const checker = services.program.getTypeChecker();
@@ -107,7 +96,56 @@ export default createRule<Options, MessageId>({
         );
 
         if (certainty === Awaitable.Never) {
-          reportNonThenableAwait(context, node);
+          context.report({
+            node,
+            messageId: 'await',
+            suggest: [
+              {
+                messageId: 'removeAwait',
+                fix(fixer) {
+                  const awaitKeyword = nullThrows(
+                    context.sourceCode.getFirstToken(node, isAwaitKeyword),
+                    NullThrowsReasons.MissingToken('await', 'await expression'),
+                  );
+
+                  const awaitTokenRemovalRange = getAwaitTokenRemovalRange(
+                    context.sourceCode,
+                    awaitKeyword,
+                  );
+                  const awaitRemovalFix = fixer.removeRange(
+                    awaitTokenRemovalRange,
+                  );
+
+                  const firstOperandToken = nullThrows(
+                    context.sourceCode.getTokenAfter(awaitKeyword),
+                    NullThrowsReasons.MissingToken(
+                      'operand',
+                      'await expression',
+                    ),
+                  );
+                  if (
+                    isStartOfArrowFunctionBodyNeedingParentheses(
+                      node,
+                      firstOperandToken,
+                      context.sourceCode,
+                    ) ||
+                    isStartOfExpressionStatementNeedingParentheses(
+                      node,
+                      firstOperandToken,
+                    )
+                  ) {
+                    return [
+                      awaitRemovalFix,
+                      fixer.insertTextBefore(awaitArgumentEsNode, '('),
+                      fixer.insertTextAfter(awaitArgumentEsNode, ')'),
+                    ];
+                  }
+
+                  return awaitRemovalFix;
+                },
+              },
+            ],
+          });
         }
       },
 
@@ -363,57 +401,4 @@ function isIterable(type: ts.Type, checker: ts.TypeChecker): boolean {
       part =>
         !!tsutils.getWellKnownSymbolPropertyOfType(part, 'iterator', checker),
     );
-}
-
-/** Reports an `await` of a value that is never thenable, suggesting to remove the `await`. */
-export function reportNonThenableAwait(
-  context: Readonly<TSESLint.RuleContext<MessageId, Options>>,
-  node: TSESTree.AwaitExpression,
-): void {
-  const awaitArgumentEsNode = node.argument;
-  context.report({
-    node,
-    messageId: 'await',
-    suggest: [
-      {
-        messageId: 'removeAwait',
-        fix(fixer) {
-          const awaitKeyword = nullThrows(
-            context.sourceCode.getFirstToken(node, isAwaitKeyword),
-            NullThrowsReasons.MissingToken('await', 'await expression'),
-          );
-
-          const awaitTokenRemovalRange = getAwaitTokenRemovalRange(
-            context.sourceCode,
-            awaitKeyword,
-          );
-          const awaitRemovalFix = fixer.removeRange(awaitTokenRemovalRange);
-
-          const firstOperandToken = nullThrows(
-            context.sourceCode.getTokenAfter(awaitKeyword),
-            NullThrowsReasons.MissingToken('operand', 'await expression'),
-          );
-          if (
-            isStartOfArrowFunctionBodyNeedingParentheses(
-              node,
-              firstOperandToken,
-              context.sourceCode,
-            ) ||
-            isStartOfExpressionStatementNeedingParentheses(
-              node,
-              firstOperandToken,
-            )
-          ) {
-            return [
-              awaitRemovalFix,
-              fixer.insertTextBefore(awaitArgumentEsNode, '('),
-              fixer.insertTextAfter(awaitArgumentEsNode, ')'),
-            ];
-          }
-
-          return awaitRemovalFix;
-        },
-      },
-    ],
-  });
 }
