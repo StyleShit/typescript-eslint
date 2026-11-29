@@ -194,10 +194,24 @@ export function createNativeChecker({
   // Light rule sets ask after a few of a file's nodes and heavy ones after most,
   // so a file's types are batched once enough of them have been asked for alone.
   function prefetchTypes(node: ts.Node, sourceFile: object) {
+    const nodes = takePendingTypes(sourceFile, 1);
+    if (!nodes) {
+      return undefined;
+    }
+    const types = checker.getTypeAtLocation(nodes.map(unwrapNode));
+    nodes.forEach((pendingNode, index) => {
+      seed(memoRoots.getTypeAtLocation, [pendingNode], wrapType(types[index]));
+    });
+    const entry = getMemoEntry(memoRoots.getTypeAtLocation, [node], 1);
+    return entry.resolved ? entry : undefined;
+  }
+
+  /** Counts misses toward a file's prefetch, and returns its nodes once due. */
+  function takePendingTypes(sourceFile: object, misses: number) {
     const pending = pendingTypes.get(sourceFile);
     if (
       !pending ||
-      ++pending.misses <
+      (pending.misses += misses) <
         Math.max(
           MINIMUM_PREFETCH_MISSES,
           pending.nodes.length * PREFETCH_TYPES_AFTER_MISSES,
@@ -206,16 +220,10 @@ export function createNativeChecker({
       return undefined;
     }
     pendingTypes.delete(sourceFile);
-    const nodes = pending.nodes.filter(
+    return pending.nodes.filter(
       pendingNode =>
         !getMemoEntry(memoRoots.getTypeAtLocation, [pendingNode], 1).resolved,
     );
-    const types = checker.getTypeAtLocation(nodes.map(unwrapNode));
-    nodes.forEach((pendingNode, index) => {
-      seed(memoRoots.getTypeAtLocation, [pendingNode], wrapType(types[index]));
-    });
-    const entry = getMemoEntry(memoRoots.getTypeAtLocation, [node], 1);
-    return entry.resolved ? entry : undefined;
   }
 
   function prefetchParameterTypes(
@@ -590,7 +598,7 @@ export function createNativeChecker({
     // For rules' tsgo implementations: one request for the types they ask
     // after, shared with `getTypeAtLocation`'s cache both ways.
     getTypesAtLocations(nodes) {
-      const missing = [
+      let missing = [
         ...new Set(
           nodes.filter(
             node =>
@@ -599,6 +607,14 @@ export function createNativeChecker({
         ),
       ];
       if (missing.length) {
+        // They count toward the file's prefetch as misses, and join it once due.
+        const pending = takePendingTypes(
+          unwrapNode(missing[0]).getSourceFile(),
+          missing.length,
+        );
+        if (pending) {
+          missing = [...new Set([...missing, ...pending])];
+        }
         const types = checker.getTypeAtLocation(missing.map(unwrapLocation));
         missing.forEach((node, index) => {
           seed(memoRoots.getTypeAtLocation, [node], wrapType(types[index]));
