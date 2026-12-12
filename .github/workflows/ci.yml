@@ -474,6 +474,23 @@ jobs:
       NX_CI_EXECUTION_ENV: '${{ matrix.os }} - ${{ matrix.name }}'
       COLLECT_COVERAGE: false
     steps:
+      # Put the checkout and the pnpm store on a Dev Drive (ReFS), so installing and writing files skips most Defender scanning.
+      - name: Set up Dev Drive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $volume = New-VHD -Path "$env:RUNNER_TEMP\dev-drive.vhdx" -SizeBytes 20GB -Dynamic |
+            Mount-VHD -Passthru |
+            Initialize-Disk -PartitionStyle GPT -Passthru |
+            New-Partition -AssignDriveLetter -UseMaximumSize |
+            Format-Volume -DevDrive -Confirm:$false -Force
+          $root = "$($volume.DriveLetter):"
+          fsutil devdrv query $root
+          New-Item -ItemType Directory "$root\workspace", "$root\pnpm-store" | Out-Null
+          Remove-Item $env:GITHUB_WORKSPACE -Recurse -Force
+          New-Item -ItemType Junction -Path $env:GITHUB_WORKSPACE -Target "$root\workspace" | Out-Null
+          "pnpm_config_store_dir=$root\pnpm-store" >> $env:GITHUB_ENV
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -522,6 +539,23 @@ jobs:
       NX_CI_EXECUTION_ENV: '${{ matrix.os }} - ${{ matrix.backend }}'
       COLLECT_COVERAGE: false,
     steps:
+      # Put the checkout and the pnpm store on a Dev Drive (ReFS), so installing and writing files skips most Defender scanning.
+      - name: Set up Dev Drive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $volume = New-VHD -Path "$env:RUNNER_TEMP\dev-drive.vhdx" -SizeBytes 20GB -Dynamic |
+            Mount-VHD -Passthru |
+            Initialize-Disk -PartitionStyle GPT -Passthru |
+            New-Partition -AssignDriveLetter -UseMaximumSize |
+            Format-Volume -DevDrive -Confirm:$false -Force
+          $root = "$($volume.DriveLetter):"
+          fsutil devdrv query $root
+          New-Item -ItemType Directory "$root\workspace", "$root\pnpm-store" | Out-Null
+          Remove-Item $env:GITHUB_WORKSPACE -Recurse -Force
+          New-Item -ItemType Junction -Path $env:GITHUB_WORKSPACE -Target "$root\workspace" | Out-Null
+          "pnpm_config_store_dir=$root\pnpm-store" >> $env:GITHUB_ENV
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
