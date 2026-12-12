@@ -30,6 +30,18 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       run: echo "$GITHUB_REF"
 
+    # CI runners are thrown away after each job, so let the kernel keep more written data in RAM
+    # before flushing it to disk. This speeds up large writes such as pnpm install and build output.
+    - name: Tune kernel writeback
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo sysctl -w \
+          vm.dirty_background_ratio=50 \
+          vm.dirty_ratio=80 \
+          vm.dirty_expire_centisecs=60000 \
+          vm.dirty_writeback_centisecs=60000
+
     - name: Install pnpm
       uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
       with:
