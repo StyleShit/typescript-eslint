@@ -483,6 +483,8 @@ jobs:
         uses: ./.github/actions/prepare-install
         with:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          # On Windows, restoring the cache is slower than downloading the packages again.
+          cache: ${{ matrix.os != 'windows-latest' }}
 
       # collect coverage on just linux
       # we don't collect coverage on other OSs so that they run faster
@@ -531,6 +533,8 @@ jobs:
         uses: ./.github/actions/prepare-install
         with:
           node-version: ${{ matrix.backend == 'tsgo' && 22 || 18 }}
+          # On Windows, restoring the cache is slower than downloading the packages again.
+          cache: ${{ matrix.os != 'windows-latest' }}
       - name: Run unit tests
         if: join(matrix.projects, ',') != ''
         run: pnpm exec nx run-many -t test --projects="$PROJECTS" --coverage=false

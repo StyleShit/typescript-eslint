@@ -14,6 +14,10 @@ inputs:
   registry-url:
     description: 'Define registry-url'
     required: false
+  cache:
+    description: 'Restore and save the pnpm store cache'
+    required: false
+    default: 'true'
   # NOTE: This is required for our use-case of sharing this action across multiple repos
   working-directory:
     description: 'Override the working directory to run the installation in'
@@ -33,7 +37,7 @@ runs:
     - name: Install pnpm
       uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
       with:
-        cache: true
+        cache: ${{ inputs.cache }}
         install: false
         working-directory: ${{ inputs.working-directory }}
 
