@@ -20,7 +20,7 @@ inputs:
     required: false
     default: '.'
 
-# outputs: - no outputs
+# outputs: - no outputs (control run)
 
 runs:
   using: 'composite'
