@@ -1,5 +1,15 @@
 {
   "mainEntryPointFilePath": "<projectFolder>/dist/index.d.ts",
+  "compiler": {
+    "overrideTsconfig": {
+      "extends": "./tsconfig.build.json",
+      "compilerOptions": {
+        "paths": {
+          "typescript": ["./dist/generated/typescript.d.ts"]
+        }
+      }
+    }
+  },
   "apiReport": {
     "enabled": false
   },
