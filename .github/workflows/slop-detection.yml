@@ -12,6 +12,10 @@ on:
   issues:
     types:
       - opened
+  pull_request:
+    types:
+      - opened
+      - reopened
 
 permissions: {}
 
@@ -70,7 +74,7 @@ jobs:
   fork-spike:
     name: Fork Spike
     if: >-
-      github.event_name == 'pull_request_target'
+      github.event_name == 'pull_request'
       && github.event.pull_request.user.type != 'Bot'
       && !contains(github.event.pull_request.labels.*.name, 'spam:exempt')
     runs-on: ubuntu-latest
