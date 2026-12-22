@@ -12,6 +12,10 @@ on:
   issues:
     types:
       - opened
+  pull_request:
+    types:
+      - opened
+      - reopened
 
 permissions: {}
 
@@ -70,10 +74,9 @@ jobs:
   fork-spike:
     name: Fork Spike
     if: >-
-      github.event_name == 'pull_request_target'
+      github.event_name == 'pull_request'
       && github.event.pull_request.user.type != 'Bot'
       && !contains(github.event.pull_request.labels.*.name, 'spam:exempt')
-      && !contains(fromJSON('["COLLABORATOR","MEMBER","OWNER"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
@@ -98,6 +101,6 @@ jobs:
           AUTHOR: ${{ github.event.pull_request.user.login }}
 
           LABEL: spam:fork-spike
-          MAX_FORKS: 20
+          MAX_FORKS: 0
           WINDOW_HOURS: 24
           HISTORY_DAYS: 90
