@@ -1,0 +1,584 @@
+diff --git a/tsc/cmd/tsnode/addon.c b/tsc/cmd/tsnode/addon.c
+new file mode 100644
+index 0000000000..e0544cce27
+--- /dev/null
++++ b/tsc/cmd/tsnode/addon.c
+@@ -0,0 +1,35 @@
++#include <node_api.h>
++#include <stdlib.h>
++#include <string.h>
++extern int tsCreateSession(char *, size_t);
++extern void tsRequest(napi_env, int, char *, size_t, char *, size_t, int, napi_value *);
++void ts_set_string(napi_env env, napi_value *out, const char *p, size_t n, int latin1) {
++  if (latin1) napi_create_string_latin1(env, p ? p : "", n, out); else napi_create_string_utf8(env, p, n, out);
++}
++void ts_set_buffer(napi_env env, napi_value *out, const char *p, size_t n) {
++  void *data; napi_value ab; napi_create_arraybuffer(env, n, &data, &ab); if (n) memcpy(data, p, n);
++  napi_create_typedarray(env, napi_uint8_array, n, ab, 0, out);
++}
++void ts_throw(napi_env env, const char *p, size_t n) { char *s = malloc(n + 1); memcpy(s, p, n); s[n] = 0; napi_throw_error(env, NULL, s); free(s); }
++/* one reusable utf8 scratch buffer per slot; napi calls are per-thread, so thread-local */
++static __thread char *scratch[2]; static __thread size_t cap[2];
++static size_t read_string(napi_env env, napi_value v, int slot) {
++  size_t n; napi_get_value_string_utf8(env, v, NULL, 0, &n);
++  if (cap[slot] < n + 1) { free(scratch[slot]); cap[slot] = (n + 1) * 2; scratch[slot] = malloc(cap[slot]); }
++  napi_get_value_string_utf8(env, v, scratch[slot], cap[slot], &n); return n;
++}
++static napi_value create(napi_env env, napi_callback_info info) {
++  size_t argc = 1; napi_value argv[1], r; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
++  size_t n = read_string(env, argv[0], 0); napi_create_int32(env, tsCreateSession(scratch[0], n), &r); return r;
++}
++/* request(session, method, payload: string, binary: 0|1) */
++static napi_value request(napi_env env, napi_callback_info info) {
++  size_t argc = 4; napi_value argv[4], r = NULL; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
++  int id, bin; napi_get_value_int32(env, argv[0], &id); napi_get_value_int32(env, argv[3], &bin);
++  size_t m = read_string(env, argv[1], 0), p = read_string(env, argv[2], 1);
++  tsRequest(env, id, scratch[0], m, scratch[1], p, bin, &r); return r;
++}
++NAPI_MODULE_INIT() {
++  napi_value f; napi_create_function(env, NULL, 0, create, NULL, &f); napi_set_named_property(env, exports, "createSession", f);
++  napi_create_function(env, NULL, 0, request, NULL, &f); napi_set_named_property(env, exports, "request", f); return exports;
++}
+diff --git a/tsc/cmd/tsnode/main.go b/tsc/cmd/tsnode/main.go
+new file mode 100644
+index 0000000000..afdd085f54
+--- /dev/null
++++ b/tsc/cmd/tsnode/main.go
+@@ -0,0 +1,98 @@
++// Command tsnode is the API server built as a Node-API addon: requests are direct calls, not pipe messages.
++package main
++
++/*
++#cgo CFLAGS: -O2
++#cgo linux LDFLAGS: -Wl,--unresolved-symbols=ignore-all
++#cgo darwin LDFLAGS: -Wl,-undefined,dynamic_lookup
++#include <stdlib.h>
++#include <stdint.h>
++#include <node_api.h>
++void ts_set_string(napi_env env, napi_value *out, const char *p, size_t n, int latin1);
++void ts_set_buffer(napi_env env, napi_value *out, const char *p, size_t n);
++void ts_throw(napi_env env, const char *p, size_t n);
++*/
++import "C"
++
++import (
++	"context"
++	"fmt"
++	"runtime/debug"
++	"sync"
++	"unsafe"
++
++	"github.com/microsoft/TypeScript/tsc/internal/api"
++	"github.com/microsoft/TypeScript/tsc/internal/bundled"
++	"github.com/microsoft/TypeScript/tsc/internal/json"
++	"github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto"
++	"github.com/microsoft/TypeScript/tsc/internal/project"
++	"github.com/microsoft/TypeScript/tsc/internal/tspath"
++	"github.com/microsoft/TypeScript/tsc/internal/vfs/osvfs"
++)
++
++var (
++	mu       sync.Mutex
++	sessions []*api.Session
++)
++
++//export tsCreateSession
++func tsCreateSession(cwd *C.char, n C.size_t) C.int {
++	dir := C.GoStringN(cwd, C.int(n))
++	session := api.NewStandaloneSession(&project.SessionInit{
++		BackgroundCtx: context.Background(),
++		FS:            bundled.WrapFS(osvfs.FS()),
++		Options: &project.SessionOptions{
++			CurrentDirectory:   tspath.RootedDirectoryPathFromAbsolute(dir),
++			DefaultLibraryPath: bundled.LibPath(),
++			PositionEncoding:   lsproto.PositionEncodingKindUTF8,
++		},
++	}, &api.SessionOptions{UseBinaryResponses: true})
++	mu.Lock()
++	defer mu.Unlock()
++	sessions = append(sessions, session)
++	return C.int(len(sessions) - 1)
++}
++
++func handle(session *api.Session, method string, params []byte) (data []byte, err error) {
++	defer func() {
++		if r := recover(); r != nil {
++			err = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
++		}
++	}()
++	result, err := session.HandleRequest(context.Background(), method, params)
++	if err != nil {
++		return nil, err
++	}
++	if raw, ok := result.(api.RawBinary); ok {
++		return raw, nil
++	}
++	return json.Marshal(result)
++}
++
++//export tsRequest
++func tsRequest(env C.napi_env, id C.int, method *C.char, methodLen C.size_t, payload *C.char, payloadLen C.size_t, binary C.int, out *C.napi_value) {
++	mu.Lock()
++	session := sessions[id]
++	mu.Unlock()
++	data, err := handle(session, C.GoStringN(method, C.int(methodLen)), C.GoBytes(unsafe.Pointer(payload), C.int(payloadLen)))
++	if err != nil {
++		data = []byte(err.Error())
++		C.ts_throw(env, (*C.char)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)))
++		return
++	}
++	p := (*C.char)(unsafe.Pointer(unsafe.SliceData(data)))
++	if binary != 0 {
++		C.ts_set_buffer(env, out, p, C.size_t(len(data)))
++		return
++	}
++	latin1 := C.int(1)
++	for _, b := range data {
++		if b >= 0x80 {
++			latin1 = 0
++			break
++		}
++	}
++	C.ts_set_string(env, out, p, C.size_t(len(data)), latin1)
++}
++
++func main() {}
+diff --git a/tsc/internal/api/query.go b/tsc/internal/api/query.go
+new file mode 100644
+index 0000000000..6db1fccdfc
+--- /dev/null
++++ b/tsc/internal/api/query.go
+@@ -0,0 +1,159 @@
++package api
++
++import (
++	"context"
++	"fmt"
++
++	"github.com/microsoft/TypeScript/tsc/internal/checker"
++	"github.com/microsoft/TypeScript/tsc/internal/json"
++	"github.com/microsoft/TypeScript/tsc/internal/project"
++)
++
++// PROTOTYPE. "queryTypes" walks a selection set server-side, so a chain of dependent requests becomes one.
++//
++//	{ locations: [...], select: { types: { apparentType: { types: { properties: ["then"] } } } } }
++//
++// The response is normalized: each type appears once, and types an earlier query returned are not repeated.
++type typeSelection struct {
++	Symbol         bool                `json:"symbol,omitzero"`
++	Types          *typeSelection      `json:"types,omitzero"`
++	ApparentType   *typeSelection      `json:"apparentType,omitzero"`
++	TypeArguments  *typeSelection      `json:"typeArguments,omitzero"`
++	BaseConstraint *typeSelection      `json:"baseConstraint,omitzero"`
++	Properties     []string            `json:"properties,omitzero"`
++	CallSignatures *signatureSelection `json:"callSignatures,omitzero"`
++}
++
++type signatureSelection struct {
++	ReturnType *typeSelection `json:"returnType,omitzero"`
++}
++
++type queryTypesParams struct {
++	Snapshot  SnapshotID     `json:"snapshot"`
++	Project   project.Handle `json:"project"`
++	Locations []NodeHandle   `json:"locations"`
++	Select    typeSelection  `json:"select"`
++}
++
++type queryTypeFields struct {
++	Id             TypeID               `json:"id"`
++	Types          []TypeID             `json:"types,omitzero"`
++	ApparentType   TypeID               `json:"apparentType,omitzero"`
++	TypeArguments  []TypeID             `json:"typeArguments,omitzero"`
++	BaseConstraint TypeID               `json:"baseConstraint,omitzero"`
++	Properties     []*SymbolResponse    `json:"properties,omitzero"`
++	CallSignatures []*SignatureResponse `json:"callSignatures,omitzero"`
++	ReturnTypes    []TypeID             `json:"returnTypes,omitzero"`
++}
++
++type queryTypesResponse struct {
++	Roots   []TypeID           `json:"roots"`
++	Types   []*TypeResponse    `json:"types"`
++	Symbols []*SymbolResponse  `json:"symbols,omitzero"`
++	Fields  []*queryTypeFields `json:"fields"`
++}
++
++func (s *Session) handleQueryTypes(ctx context.Context, raw json.Value) (*queryTypesResponse, error) {
++	var params queryTypesParams
++	if err := json.Unmarshal(raw, &params); err != nil {
++		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
++	}
++	setup, err := s.setupChecker(ctx, params.Snapshot, params.Project)
++	if err != nil {
++		return nil, err
++	}
++	defer setup.done()
++	if s.querySent == nil || s.querySentProject != params.Project || s.querySentSnapshot != params.Snapshot {
++		s.querySent = map[*checker.Type]struct{}{}
++		s.queryVisited = map[queryVisitKey]struct{}{}
++		s.querySentProject, s.querySentSnapshot = params.Project, params.Snapshot
++	}
++
++	c := setup.checker
++	resp := &queryTypesResponse{Roots: make([]TypeID, len(params.Locations)), Types: []*TypeResponse{}, Fields: []*queryTypeFields{}}
++	selectKey, _ := json.Marshal(params.Select)
++	send := func(t *checker.Type) TypeID {
++		if _, ok := s.querySent[t]; !ok {
++			s.querySent[t] = struct{}{}
++			resp.Types = append(resp.Types, setup.sd.newTypeResponse(setup.projectID, t, c))
++		}
++		return TypeHandle(t)
++	}
++	var visit func(t *checker.Type, sel *typeSelection, path string) TypeID
++	each := func(types []*checker.Type, sel *typeSelection, path string) []TypeID {
++		ids := make([]TypeID, len(types))
++		for i, member := range types {
++			ids[i] = visit(member, sel, path)
++		}
++		return ids
++	}
++	visit = func(t *checker.Type, sel *typeSelection, path string) TypeID {
++		id := send(t)
++		key := queryVisitKey{t, path}
++		if _, ok := s.queryVisited[key]; ok {
++			return id
++		}
++		s.queryVisited[key] = struct{}{}
++		fields := &queryTypeFields{Id: id}
++		any := false
++		if sel.Types != nil && t.Flags()&checker.TypeFlagsUnionOrIntersection != 0 {
++			fields.Types = each(t.Types(), sel.Types, path+".types")
++			any = true
++		} else if sel.Types != nil {
++			// A type that isn't a union is its own only constituent.
++			visit(t, sel.Types, path+".types")
++		}
++		if sel.ApparentType != nil {
++			fields.ApparentType = visit(c.GetApparentType(t), sel.ApparentType, path+".apparentType")
++			any = true
++		}
++		if sel.TypeArguments != nil && t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
++			fields.TypeArguments = each(c.GetTypeArguments(t), sel.TypeArguments, path+".typeArguments")
++			any = true
++		}
++		if sel.BaseConstraint != nil {
++			if constraint := c.GetBaseConstraintOfType(t); constraint != nil {
++				fields.BaseConstraint = visit(constraint, sel.BaseConstraint, path+".baseConstraint")
++				any = true
++			}
++		}
++		if sel.CallSignatures != nil {
++			for _, signature := range c.GetSignaturesOfType(t, checker.SignatureKindCall) {
++				fields.CallSignatures = append(fields.CallSignatures, setup.newSignatureResponse(signature))
++				if sel.CallSignatures.ReturnType != nil {
++					fields.ReturnTypes = append(fields.ReturnTypes, visit(c.GetReturnTypeOfSignature(signature), sel.CallSignatures.ReturnType, path+".returnType"))
++				}
++				any = true
++			}
++		}
++		if len(sel.Properties) > 0 {
++			fields.Properties = make([]*SymbolResponse, len(sel.Properties))
++			for i, name := range sel.Properties {
++				if property := c.GetPropertyOfType(t, name); property != nil {
++					fields.Properties[i] = setup.newSymbolResponse(property)
++				}
++			}
++			any = true
++		}
++		if sel.Symbol && t.Symbol() != nil {
++			resp.Symbols = append(resp.Symbols, setup.newSymbolResponse(t.Symbol()))
++		}
++		if any {
++			resp.Fields = append(resp.Fields, fields)
++		}
++		return id
++	}
++	for i, location := range params.Locations {
++		node, err := setup.sd.resolveNodeHandle(setup.program, location)
++		if err != nil {
++			return nil, err
++		}
++		resp.Roots[i] = visit(s.warmer.typeOf(c, node), &params.Select, string(selectKey))
++	}
++	return resp, nil
++}
++
++type queryVisitKey struct {
++	t    *checker.Type
++	path string
++}
+diff --git a/tsc/internal/api/server.go b/tsc/internal/api/server.go
+index 64c12389e4..6b16bcee5d 100644
+--- a/tsc/internal/api/server.go
++++ b/tsc/internal/api/server.go
+@@ -85,7 +85,7 @@ func (s *StdioServer) Run(ctx context.Context) error {
+ 		defer t.Close()
+ 		transport = t
+ 	} else {
+-		t := ipc.NewStdioTransport(s.options.In, s.options.Out)
++		t := ipc.NewStdioTransport(ipc.NewSpinReader(s.options.In), s.options.Out)
+ 		defer t.Close()
+ 		transport = t
+ 	}
+diff --git a/tsc/internal/api/session.go b/tsc/internal/api/session.go
+index 04c8946d53..699a7b0b49 100644
+--- a/tsc/internal/api/session.go
++++ b/tsc/internal/api/session.go
+@@ -568,6 +568,11 @@ type Session struct {
+ 
+ 	// This is set to true when using TupleProtocol.
+ 	useBinaryResponses      bool
++	warmer                  warmer
++	querySent               map[*checker.Type]struct{}
++	queryVisited            map[queryVisitKey]struct{}
++	querySentProject        project.Handle
++	querySentSnapshot       SnapshotID
+ 	batchResponsePages      sync.Map
+ 	nextBatchResponsePageID atomic.Uint64
+ 
+@@ -839,7 +844,9 @@ func (s *Session) setupChecker(ctx context.Context, snapshot SnapshotID, project
+ 		return checkerSetup{}, err
+ 	}
+ 
++	acquired := s.warmer.acquire()
+ 	c, done := program.GetTypeChecker(core.WithCheckerLifetime(ctx, core.CheckerLifetimeAPI))
++	acquired()
+ 	return checkerSetup{
+ 		sd:        sd,
+ 		snapshot:  snapshot,
+@@ -884,6 +891,10 @@ func (s *Session) HandleRequest(ctx context.Context, method string, params json.
+ 		return params, nil
+ 	case "ping":
+ 		return "pong", nil
++	case "queryTypes":
++		return s.handleQueryTypes(ctx, params)
++	case "warmStats":
++		return map[string]int{"hits": s.warmer.hits, "misses": s.warmer.misses}, nil
+ 	}
+ 
+ 	parsed, err := unmarshalPayload(method, params)
+@@ -2523,7 +2534,10 @@ func (s *Session) handleGetSourceFile(ctx context.Context, params *GetSourceFile
+ 		return nil, err
+ 	}
+ 
+-	return s.encodeSourceFileResponse(program.GetSourceFile(params.File.ToFileName(program.BaseDirectory())))
++	file := program.GetSourceFile(params.File.ToFileName(program.BaseDirectory()))
++	response, err := s.encodeSourceFileResponse(file)
++	s.warmer.start(program, file)
++	return response, err
+ }
+ 
+ // handleGetConfigFileNames returns tsconfig file names associated with the project's command line.
+@@ -3148,7 +3162,7 @@ func (s *Session) handleGetTypeAtLocation(ctx context.Context, params *GetTypeAt
+ 		return nil, err
+ 	}
+ 
+-	return setup.sd.newTypeResponse(setup.projectID, setup.checker.GetTypeAtLocation(node), setup.checker), nil
++	return setup.sd.newTypeResponse(setup.projectID, s.warmer.typeOf(setup.checker, node), setup.checker), nil
+ }
+ 
+ // handleGetTypeAtLocations returns types at multiple node locations.
+@@ -3167,7 +3181,7 @@ func (s *Session) handleGetTypeAtLocations(ctx context.Context, params *GetTypeA
+ 		}
+ 		// resolveNodeHandle errors on an unresolvable handle and GetTypeAtLocation
+ 		// never returns nil, so every element resolves to a type (error type at worst).
+-		results[i] = setup.sd.newTypeResponse(setup.projectID, setup.checker.GetTypeAtLocation(node), setup.checker)
++		results[i] = setup.sd.newTypeResponse(setup.projectID, s.warmer.typeOf(setup.checker, node), setup.checker)
+ 	}
+ 
+ 	return results, nil
+@@ -3819,7 +3833,7 @@ func (s *Session) handleGetContextualType(ctx context.Context, params *GetContex
+ 		return nil, nil
+ 	}
+ 
+-	t := setup.checker.GetContextualType(node, checker.ContextFlagsNone)
++	t := s.warmer.contextualTypeOf(setup.checker, node)
+ 	if t == nil {
+ 		return nil, nil
+ 	}
+diff --git a/tsc/internal/api/warm.go b/tsc/internal/api/warm.go
+new file mode 100644
+index 0000000000..b3fc1a666d
+--- /dev/null
++++ b/tsc/internal/api/warm.go
+@@ -0,0 +1,134 @@
++package api
++
++import (
++	"context"
++	"os"
++	"strconv"
++	"sync/atomic"
++	"time"
++
++	"github.com/microsoft/TypeScript/tsc/internal/api/encoder"
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/checker"
++	"github.com/microsoft/TypeScript/tsc/internal/compiler"
++	"github.com/microsoft/TypeScript/tsc/internal/core"
++)
++
++// PROTOTYPE. A synchronous client that just fetched a source file is about to spend milliseconds converting it,
++// and then to ask for its types. The warmer computes them on another core meanwhile, giving the checker back
++// between nodes whenever a request wants it.
++var warmEnabled = os.Getenv("TS_API_WARM") != ""
++var warmAhead, _ = strconv.Atoi(os.Getenv("TS_API_WARM"))
++
++type warmer struct {
++	wants atomic.Int32 // requests waiting for the checker
++	busy  atomic.Bool  // the warmer holds the checker
++	epoch atomic.Int64 // bumped to abandon the previous file
++
++	// Only touched while holding the checker.
++	owner      *checker.Checker
++	types      map[*ast.Node]*checker.Type
++	contextual map[*ast.Node]*checker.Type
++	hits       int
++	misses     int
++}
++
++// acquire runs before a request takes the checker. Spinning is cheaper than parking: nodes take microseconds.
++func (w *warmer) acquire() func() {
++	if !w.busy.Load() {
++		return func() {}
++	}
++	w.wants.Add(1)
++	for deadline := time.Now().Add(100 * time.Microsecond); w.busy.Load() && time.Now().Before(deadline); {
++	}
++	return func() { w.wants.Add(-1) }
++}
++
++func (w *warmer) typeOf(c *checker.Checker, node *ast.Node) *checker.Type {
++	if w.owner == c {
++		if t := w.types[node]; t != nil {
++			w.hits++
++			return t
++		}
++	}
++	w.misses++
++	return c.GetTypeAtLocation(node)
++}
++
++func (w *warmer) contextualTypeOf(c *checker.Checker, node *ast.Node) *checker.Type {
++	if w.owner == c {
++		if t, ok := w.contextual[node]; ok {
++			return t
++		}
++	}
++	return c.GetContextualType(node, checker.ContextFlagsNone)
++}
++
++func (w *warmer) start(program *compiler.Program, file *ast.SourceFile) {
++	if !warmEnabled || file == nil || file.IsDeclarationFile {
++		return
++	}
++	epoch := w.epoch.Add(1)
++	go func() {
++		defer func() { _ = recover() }()
++		w.run(program, file, epoch)
++		if warmAhead > 1 {
++			files := program.GetSourceFiles()
++			for i, f := range files {
++				if f == file {
++					for _, next := range files[i+1 : min(len(files), i+warmAhead)] {
++						if !next.IsDeclarationFile {
++							w.run(program, next, epoch)
++						}
++					}
++					break
++				}
++			}
++		}
++	}()
++}
++
++func (w *warmer) run(program *compiler.Program, file *ast.SourceFile, epoch int64) {
++	ctx := core.WithCheckerLifetime(context.Background(), core.CheckerLifetimeAPI)
++	nodes := encoder.GetNodeIndexTable(file).Nodes
++	c, done := program.GetTypeChecker(ctx)
++	w.busy.Store(true)
++	defer func() { w.busy.Store(false); done() }()
++	if w.owner != c || len(w.types) > 200_000 {
++		w.owner = c
++		w.types = make(map[*ast.Node]*checker.Type)
++		w.contextual = make(map[*ast.Node]*checker.Type)
++	}
++	for _, node := range nodes {
++		if node == nil || !ast.IsExpressionNode(node) || node.Flags&ast.NodeFlagsReparsed != 0 {
++			continue
++		}
++		if w.epoch.Load() != epoch {
++			return
++		}
++		if w.wants.Load() > 0 {
++			w.busy.Store(false)
++			done()
++			for w.wants.Load() > 0 {
++				time.Sleep(5 * time.Microsecond)
++			}
++			c, done = program.GetTypeChecker(ctx)
++			w.busy.Store(true)
++			if w.owner != c {
++				return
++			}
++		}
++		if w.types[node] != nil {
++			continue
++		}
++		w.types[node] = c.GetTypeAtLocation(node)
++		switch node.Kind {
++		case ast.KindCallExpression, ast.KindNewExpression:
++			c.GetResolvedSignature(node)
++		}
++		switch node.Parent.Kind {
++		case ast.KindCallExpression, ast.KindNewExpression, ast.KindPropertyAssignment, ast.KindReturnStatement, ast.KindVariableDeclaration:
++			w.contextual[node] = c.GetContextualType(node, checker.ContextFlagsNone)
++		}
++	}
++}
+diff --git a/tsc/internal/ipc/spin_unix.go b/tsc/internal/ipc/spin_unix.go
+new file mode 100644
+index 0000000000..d834b47241
+--- /dev/null
++++ b/tsc/internal/ipc/spin_unix.go
+@@ -0,0 +1,39 @@
++//go:build unix
++
++package ipc
++
++import (
++	"io"
++	"os"
++	"strconv"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++// spinReader polls a descriptor briefly before blocking on it. Synchronous clients send their next request
++// microseconds after a response, and waking a parked thread on an idle core costs far more than answering it.
++type spinReader struct {
++	io.ReadCloser
++	fds  []unix.PollFd
++	spin time.Duration
++}
++
++// NewSpinReader wraps r when it is a file descriptor; other readers are returned unchanged.
++func NewSpinReader(r io.ReadCloser) io.ReadCloser {
++	file, ok := r.(*os.File)
++	us, _ := strconv.Atoi(os.Getenv("TS_API_SPIN_US"))
++	if !ok || us <= 0 {
++		return r
++	}
++	return &spinReader{ReadCloser: r, fds: []unix.PollFd{{Fd: int32(file.Fd()), Events: unix.POLLIN}}, spin: time.Duration(us) * time.Microsecond}
++}
++
++func (r *spinReader) Read(p []byte) (int, error) {
++	for deadline := time.Now().Add(r.spin); time.Now().Before(deadline); {
++		if n, err := unix.Poll(r.fds, 0); n > 0 || (err != nil && err != unix.EINTR) {
++			break
++		}
++	}
++	return r.ReadCloser.Read(p)
++}
