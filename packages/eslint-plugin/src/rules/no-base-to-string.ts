@@ -39,6 +39,14 @@ export type MessageIds =
 
 const stringificationMethodNames = ['toLocaleString', 'toString', 'valueOf'];
 
+// These answers depend only on the type, so every file of a program shares them.
+const isToStringLikeFromObjectCache = new WeakMap<
+  ts.Type,
+  { result: boolean | undefined }
+>();
+const mayRequireOwnStringificationCache = new WeakMap<ts.Type, boolean>();
+const requiresOwnStringificationCache = new WeakMap<ts.Type, boolean>();
+
 const canHaveTypeParameters = (declaration: ts.Declaration) => {
   return (
     ts.isTypeAliasDeclaration(declaration) ||
@@ -351,6 +359,15 @@ export default createRule<Options, MessageIds>({
     }
 
     function isToStringLikeFromObject(type: ts.Type) {
+      let cached = isToStringLikeFromObjectCache.get(type);
+      if (!cached) {
+        cached = { result: computeIsToStringLikeFromObject(type) };
+        isToStringLikeFromObjectCache.set(type, cached);
+      }
+      return cached.result;
+    }
+
+    function computeIsToStringLikeFromObject(type: ts.Type) {
       // An explicit [Symbol.toPrimitive] declaration is always user-defined
       if (
         type
@@ -408,32 +425,50 @@ export default createRule<Options, MessageIds>({
       );
     }
 
+    function requiresOwnStringification(type: ts.Type) {
+      let result = requiresOwnStringificationCache.get(type);
+      if (result == null) {
+        result = computeRequiresOwnStringification(type);
+        requiresOwnStringificationCache.set(type, result);
+      }
+      return result;
+    }
+
     // TypeScript lets Object.prototype's toString satisfy a required one:
     // https://github.com/typescript-eslint/typescript-eslint/issues/6051
-    function requiresOwnStringification(type: ts.Type) {
-      if (
-        !tsutils.isObjectType(type) ||
-        type.getCallSignatures().length ||
-        type.getConstructSignatures().length
-      ) {
+    function computeRequiresOwnStringification(type: ts.Type) {
+      if (!tsutils.isObjectType(type)) {
         return false;
       }
 
-      return stringificationMethodNames.some(propertyName => {
-        const property = checker.getPropertyOfType(type, propertyName);
-        if (
-          !property ||
-          tsutils.isSymbolFlagSet(property, ts.SymbolFlags.Optional)
-        ) {
-          return false;
-        }
+      const hasOwnStringification = stringificationMethodNames.some(
+        propertyName => {
+          const property = checker.getPropertyOfType(type, propertyName);
+          if (
+            !property ||
+            tsutils.isSymbolFlagSet(property, ts.SymbolFlags.Optional)
+          ) {
+            return false;
+          }
 
-        const declarations = property.getDeclarations();
-        return (
-          !declarations?.length ||
-          isDeclaredOutside(declarations, ['Array', 'Object', 'ReadonlyArray'])
-        );
-      });
+          const declarations = property.getDeclarations();
+          return (
+            !declarations?.length ||
+            isDeclaredOutside(declarations, [
+              'Array',
+              'Object',
+              'ReadonlyArray',
+            ])
+          );
+        },
+      );
+
+      // Checked last because hardly any type gets this far.
+      return (
+        hasOwnStringification &&
+        !type.getCallSignatures().length &&
+        !type.getConstructSignatures().length
+      );
     }
 
     function resolveConstraint(type: ts.Type) {
@@ -494,8 +529,6 @@ export default createRule<Options, MessageIds>({
 
       return requiresOwnStringification(resolved);
     }
-
-    const mayRequireOwnStringificationCache = new Map<ts.Type, boolean>();
 
     function mayRequireOwnStringificationCached(type: ts.Type) {
       let result = mayRequireOwnStringificationCache.get(type);
